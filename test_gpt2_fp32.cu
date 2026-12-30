@@ -28,6 +28,98 @@ int check_tensor(float *a, float *b, int n, const char* label) {
     return ok;
 }
 
+// bf16 unit roundoff, in bf16 mode the limits are k * u
+const double bf16_u = 1.0 / 256.0;
+// k is about 2x the largest relative error measured with bf16, a real bug gives ~256 u
+const double k_logits = 2.0;
+const double k_loss = 24.0;
+const double k_grads = 32.0;
+// the final layernorm grads come right after the large logits (up to ~333) and are much noisier
+const double k_lnf = 176.0;
+
+// prints a relative error in units of u and checks it against k * u
+int check_rel(double rel, double k) {
+    int ok = rel <= k * bf16_u;
+    printf(" | %6.1f u (limit %5.1f u) %s", rel / bf16_u, k, ok ? "OK" : "NOT OK");
+    return ok;
+}
+
+// fp32 mode: absolute g13_tol, bf16 mode: relative k_loss * u
+int loss_ok(float loss, float ref) {
+    if (matmul_precision == MATMUL_PREC_BF16) {
+        return fabs(loss - ref) / fabs(ref) <= k_loss * bf16_u;
+    }
+    return fabsf(loss - ref) < g13_tol;
+}
+
+// relative error of a loss in units of u
+double loss_rel_u(float loss, float ref) {
+    return fabs(loss - ref) / fabs(ref) / bf16_u;
+}
+
+// error of the gradients per parameter tensor, checked in bf16 mode
+int grad_error_report(const float* a, const float* b, const size_t* sizes, float tol) {
+    const char* names[NUM_PARAMETER_TENSORS] = {"wte", "wpe", "ln1w", "ln1b", "qkvw", "qkvb",
+        "attprojw", "attprojb", "ln2w", "ln2b", "fcw", "fcb", "fcprojw", "fcprojb", "lnfw", "lnfb"};
+    size_t offset = 0;
+    int ok = 1;
+    printf("gradient error per tensor (tolerance %.1e):\n", tol);
+    for (int t = 0; t < NUM_PARAMETER_TENSORS; t++) {
+        float max_abs = 0.0f;
+        float max_ref = 0.0f;
+        double sum_err = 0.0;
+        double sum_ref = 0.0;
+        size_t over = 0;
+        for (size_t i = offset; i < offset + sizes[t]; i++) {
+            float err = fabsf(a[i] - b[i]);
+            max_abs = fmaxf(max_abs, err);
+            max_ref = fmaxf(max_ref, fabsf(b[i]));
+            sum_err += err;
+            sum_ref += fabsf(b[i]);
+            if (err > tol) { over++; }
+        }
+        // relative error of the whole tensor, safe when single values are near zero
+        double rel = sum_ref > 0.0 ? sum_err / sum_ref : 0.0;
+        printf("%-8s n=%9zu | max abs err %.2e | max |ref| %.2e | rel err %.2e | over tol %zu",
+               names[t], sizes[t], max_abs, max_ref, rel, over);
+        if (matmul_precision == MATMUL_PREC_BF16) {
+            int is_lnf = strcmp(names[t], "lnfw") == 0 || strcmp(names[t], "lnfb") == 0;
+            ok = check_rel(rel, is_lnf ? k_lnf : k_grads) && ok;
+        }
+        printf("\n");
+        offset += sizes[t];
+    }
+    return ok;
+}
+
+// error of all the logits, skipping the padded columns, checked in bf16 mode
+int logits_error_report(const float* calc, const float* ref, int BT, int V, int Vp, float tol) {
+    float max_abs = 0.0f;
+    float max_ref = 0.0f;
+    double sum_err = 0.0;
+    double sum_ref = 0.0;
+    size_t over = 0;
+    for (int bt = 0; bt < BT; bt++) {
+        for (int v = 0; v < V; v++) {
+            float err = fabsf(calc[bt * Vp + v] - ref[bt * V + v]);
+            max_abs = fmaxf(max_abs, err);
+            max_ref = fmaxf(max_ref, fabsf(ref[bt * V + v]));
+            sum_err += err;
+            sum_ref += fabsf(ref[bt * V + v]);
+            if (err > tol) { over++; }
+        }
+    }
+    double rel = sum_ref > 0.0 ? sum_err / sum_ref : 0.0;
+    printf("logits n=%d | max abs err %.2e | max |ref| %.2e | rel err %.2e | over tol %zu",
+           BT * V, max_abs, max_ref, rel, over);
+    int ok = 1;
+    if (matmul_precision == MATMUL_PREC_BF16) {
+        ok = check_rel(rel, k_logits);
+    }
+    printf("\n");
+    return ok;
+}
+
 int main(int argc, char *argv[]) {
 
     // Group 13: same -k / -p options as the trainer, so every version can be tested
@@ -36,9 +128,10 @@ int main(int argc, char *argv[]) {
         else if (strcmp(argv[i], "-p") == 0) { matmul_precision = atoi(argv[i+1]); }
         else { fprintf(stderr, "usage: %s [-k impl] [-p precision]\n", argv[0]); exit(EXIT_FAILURE); }
     }
-    if (matmul_precision == MATMUL_PREC_BF16) { g13_tol = 1e-2f; } // TODO Pol: relaxed BF16 tolerance
-    printf("matmul_forward impl: %s, precision: %s, tolerance: %g\n",
-           matmul_fwd_impl_name(matmul_fwd_impl), matmul_precision_name(matmul_precision), g13_tol);
+    // in bf16 mode the checks use the relative error of each tensor, limit k * u (see k_logits and the others)
+    printf("matmul_forward impl: %s, precision: %s, tolerance: %s\n",
+           matmul_fwd_impl_name(matmul_fwd_impl), matmul_precision_name(matmul_precision),
+           matmul_precision == MATMUL_PREC_BF16 ? "relative, k * u" : "1e-2 absolute");
 
     // set up the device
     int deviceIdx = 0;
@@ -126,7 +219,8 @@ int main(int argc, char *argv[]) {
             }
             float diff = fabsf(expected_logits[bt*V + v] - logits_cpu[i]);
             max_diff = fmaxf(max_diff, diff);
-            if (diff >= g13_tol) {
+            // in bf16 mode the logits are checked by logits_error_report
+            if (matmul_precision != MATMUL_PREC_BF16 && diff >= g13_tol) {
                 printf("MISMATCH AT INDEX %d,%d: ", bt, v);
                 printf("%f %f\n", expected_logits[bt*V + v], logits_cpu[i]);
                 logits_ok = 0;
@@ -135,6 +229,7 @@ int main(int argc, char *argv[]) {
             }
         }
     }
+    logits_ok = logits_error_report(logits_cpu, expected_logits, B * T, V, Vp, g13_tol) && logits_ok;
     allok = allok && logits_ok;
     if(!logits_ok) { printf("NOT "); }
     printf("OK (LOGITS)\n");
@@ -155,11 +250,11 @@ int main(int argc, char *argv[]) {
             free(logits_cpu);
 
             // compare the achieved loss
-            if (fabsf(model.mean_loss - *expected_loss) >= g13_tol) {
-                printf("LOSS MISMATCH: %f %f\n", model.mean_loss, *expected_loss);
+            if (!loss_ok(model.mean_loss, *expected_loss)) {
+                printf("LOSS MISMATCH: %f %f (%.1f u)\n", model.mean_loss, *expected_loss, loss_rel_u(model.mean_loss, *expected_loss));
                 allok = 0;
             } else {
-                printf("LOSS OK: %f %f\n", model.mean_loss, *expected_loss);
+                printf("LOSS OK: %f %f (%.1f u)\n", model.mean_loss, *expected_loss, loss_rel_u(model.mean_loss, *expected_loss));
             }
 
             // and now compare the gradients on the parameters
@@ -198,7 +293,11 @@ int main(int argc, char *argv[]) {
 
             // compare the gradients ona the parameters all at once
             cudaMemcpy(calculated_grads_memory, model.grads_memory, model.num_parameters * sizeof(float), cudaMemcpyDeviceToHost);
-            check_tensor(calculated_grads_memory, expected_grads_memory, model.num_parameters, "grads");
+            // the grads now count for allok, element wise in fp32 mode, per tensor in bf16 mode
+            if (matmul_precision != MATMUL_PREC_BF16) {
+                allok = allok & check_tensor(calculated_grads_memory, expected_grads_memory, model.num_parameters, "grads");
+            }
+            allok = allok & grad_error_report(calculated_grads_memory, expected_grads_memory, model.param_sizes, g13_tol);
         }
 
         gpt2_update(&model, 1e-4f, 0.9f, 0.999f, 1e-8f, 0.01f, step+1);
@@ -224,11 +323,11 @@ int main(int argc, char *argv[]) {
 
     // compare
     for (int i = 0; i < 10; i++) {
-        if (fabsf(losses[i] - expected_losses[i]) >= g13_tol) {
-            printf("LOSS MISMATCH AT STEP %d: %f %f\n", i, losses[i], expected_losses[i]);
+        if (!loss_ok(losses[i], expected_losses[i])) {
+            printf("LOSS MISMATCH AT STEP %d: %f %f (%.1f u)\n", i, losses[i], expected_losses[i], loss_rel_u(losses[i], expected_losses[i]));
             allok = 0;
         } else {
-            printf("loss ok at step %d: %f %f\n", i, losses[i], expected_losses[i]);
+            printf("loss ok at step %d: %f %f (%.1f u)\n", i, losses[i], expected_losses[i], loss_rel_u(losses[i], expected_losses[i]));
         }
     }
 

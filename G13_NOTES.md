@@ -21,14 +21,15 @@ nvcc 12.5.82, cuBLAS/cuBLASLt 12.8.4, Nsight Systems 2024.2.3, Nsight Compute 20
 |---|---|---|
 | `-f 0/1` | TF32 Tensor Cores in cuBLAS off/on. `-f 0` = pure FP32 accuracy reference | 1 |
 | `-k 0/1/2` | forward matmul: 0 kernel4, 1 cublas (T3), 2 cublasLt (T3) | 0 |
-| `-p 0/1` | precision of ALL matmuls (forward, backward, attention): 0 fp32, 1 bf16 (T4) | 0 |
+| `-p 0/1` | precision of the linear layer matmuls (forward and backward): 0 fp32, 1 bf16 (T4, needs `-k 1`). Attention stays FP32/TF32, see `README_T4.md` | 0 |
 | `-w N` | warm-up steps left out of the timing summary | 3 |
 
 `-k` and `-p` combine. Versions that don't exist yet stop with "not implemented yet".
 `kernel4` is plain FP32 in both `-f` settings: TF32 only affects the matmuls already done with cuBLAS.
 
 The test program takes the same `-k` and `-p`: `./test_gpt2fp32cu -k 2 -p 0`.
-Its allowed error is `g13_tol` (1e-2, llm.c's value); BF16 needs a larger one (Pol decides).
+Its allowed error is `g13_tol` (1e-2, llm.c's value). With `-p 1` it checks the relative error of each tensor
+in units of the BF16 roundoff instead (see `README_T4.md`): `./test_gpt2fp32cu -k 1 -p 1`.
 
 ## 3. The matmul wrapper
 All forward matmuls go through
@@ -39,7 +40,8 @@ All forward matmuls go through
 - A version that fuses GELU writes both and sets `gelu_done = 1`; otherwise the wrapper runs
   the normal GELU kernel afterwards, so the result is the same.
 - BF16 (Pol): to start, convert to BF16 inside the wrapper (FP32 in, FP32 out). Moving the
-  conversions out is a later optimization. Backward and attention cuBLAS calls should follow `-p` too.
+  conversions out is a later optimization. The backward matmuls follow `-p` too; the attention ones stay
+  FP32/TF32, because converting the T x T attention matrix costs more than the TF32 GEMM (see `README_T4.md`).
 
 ## 4. Measurement method
 - Validation only at the start and end, sampling only at the end (`-v 100000 -s 100000`):
@@ -50,7 +52,7 @@ All forward matmuls go through
 - Every run prints one `RESULT` line: TF32, impl, precision, mean_ms, std_ms, tok_per_s,
   two memory numbers, first and final validation loss, final training loss.
 - Memory: `llmc_mem_mib` = llm.c's own buffers (weights, gradients, AdamW m/v, activations,
-  activation gradients) — Pol's number for BF16 savings. `gpu_mem_mib` = highest device memory in
+  activation gradients, and with `-p 1` the BF16 GEMM operands). `gpu_mem_mib` = highest device memory in
   use (cudaMemGetInfo) after any step, incl. cuBLAS workspace and CUDA context — Joan's number.
 - One tool per kind of number: times from `g13_bench.sh`, % time per kernel from nsys,
   hardware metrics (bandwidth, FLOP/s, % of peak) from ncu. ncu can't lock clocks on MIG

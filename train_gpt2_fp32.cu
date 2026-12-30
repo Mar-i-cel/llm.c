@@ -16,6 +16,7 @@ the layernorms are connected to the residuals so we += in layernorm backward.
 #include <math.h>
 #include <time.h>
 #include <assert.h>
+#include <stdint.h>
 #include <float.h>
 #include <string.h>
 #include <unistd.h>
@@ -23,6 +24,7 @@ the layernorms are connected to the residuals so we += in layernorm backward.
 // GPU / CUDA related
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 #include <nvtx3/nvToolsExt.h> // header-only in CUDA 12, used for nsys ranges
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -66,7 +68,7 @@ cublasHandle_t cublas_handle;
 // ----------------------------------------------------------------------------
 // Group 13: matmul selection, set on the command line
 //   -k  forward matmul implementation (T3, Joan)
-//   -p  precision of ALL matmuls: forward, backward and attention (T4, Pol)
+//   -p  precision of the linear layer matmuls, forward and backward (T4, Pol); attention stays fp32/tf32
 // The two combine, e.g. -k 2 -p 0 (cuBLASLt, FP32) vs -k 2 -p 1 (cuBLASLt, BF16).
 enum MatmulFwdImpl {
     MATMUL_FWD_KERNEL4  = 0, // original hand-written kernel (baseline)
@@ -96,6 +98,11 @@ static const char* matmul_precision_name(int p) {
         default:               return "unknown";
     }
 }
+
+// T4: bf16 copies of the two gemm operands, reused by every gemm
+__nv_bfloat16* bf16_a = NULL;
+__nv_bfloat16* bf16_b = NULL;
+size_t bf16_scratch_bytes = 0;
 
 namespace cg = cooperative_groups;
 
@@ -721,6 +728,37 @@ __global__ void __launch_bounds__(16*16, 2) matmul_forward_kernel4(float* out,
     }
 }
 
+// fp32 to bf16, each thread converts 4 elements (see dev/cuda/convert_bf16.cu)
+__global__ void convert_bf16_kernel(__nv_bfloat16* out, const float* inp, int N) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < N) {
+        float4 v = *(const float4*)(inp + i);
+        unsigned int b0 = __bfloat16_as_ushort(__float2bfloat16(v.x));
+        unsigned int b1 = __bfloat16_as_ushort(__float2bfloat16(v.y));
+        unsigned int b2 = __bfloat16_as_ushort(__float2bfloat16(v.z));
+        unsigned int b3 = __bfloat16_as_ushort(__float2bfloat16(v.w));
+        // pack 4 bf16 into 8 bytes, first element in the low bits
+        uint2 packed;
+        packed.x = b0 | (b1 << 16);
+        packed.y = b2 | (b3 << 16);
+        *(uint2*)(out + i) = packed;
+    } else {
+        // last 1 to 3 elements
+        for (int k = i; k < N; k++) {
+            out[k] = __float2bfloat16(inp[k]);
+        }
+    }
+}
+
+// out (N = rows * OC) += bias (OC), each thread adds 4 elements of one row
+__global__ void add_bias_kernel(float* out, const float* bias, int N, int OC) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i < N) {
+        float4 o = *(float4*)(out + i);
+        float4 b = *(const float4*)(bias + i % OC);
+        *(float4*)(out + i) = add_float4(o, b);
+    }
+}
 
 // ----------------------------------------------------------------------------
 // kernel launchers
@@ -756,6 +794,52 @@ void layernorm_forward(float* out, float* mean, float* rstd,
     cudaCheck(cudaGetLastError());
 }
 
+void convert_to_bf16(__nv_bfloat16* out, const float* inp, int N) {
+    // float4 loads need 16-byte aligned input
+    assert((uintptr_t)inp % 16 == 0);
+    const int block_size = 128;
+    const int grid_size = CEIL_DIV(N, block_size * 4);
+    convert_bf16_kernel<<<grid_size, block_size>>>(out, inp, N);
+    cudaCheck(cudaGetLastError());
+}
+
+// scratch for the two bf16 gemm operands, sized for the largest gemm (the logits)
+void bf16_scratch_alloc(int B, int T, int C, int Vp) {
+    size_t a_size = (size_t)Vp * C;
+    size_t b_size = (size_t)B * T * Vp;
+    cudaCheck(cudaMalloc((void**)&bf16_a, a_size * sizeof(__nv_bfloat16)));
+    cudaCheck(cudaMalloc((void**)&bf16_b, b_size * sizeof(__nv_bfloat16)));
+    bf16_scratch_bytes = (a_size + b_size) * sizeof(__nv_bfloat16);
+    printf("allocated %zu MiB for bf16 gemm operands\n", bf16_scratch_bytes >> 20);
+}
+
+void add_bias(float* out, const float* bias, int N, int OC) {
+    // float4 needs OC % 4 == 0 and 16-byte aligned pointers
+    assert(OC % 4 == 0);
+    assert((uintptr_t)out % 16 == 0 && (uintptr_t)bias % 16 == 0);
+    const int block_size = 128;
+    const int grid_size = CEIL_DIV(N, block_size * 4);
+    add_bias_kernel<<<grid_size, block_size>>>(out, bias, N, OC);
+    cudaCheck(cudaGetLastError());
+}
+
+// out = inp * weight^T + bias, bf16 operands, fp32 accumulate and output
+void matmul_forward_bf16(float* out,
+                         const float* inp, const float* weight, const float* bias,
+                         int B, int T, int C, int OC) {
+    float one = 1.0f;
+    float zero = 0.0f;
+    convert_to_bf16(bf16_a, weight, OC * C);
+    convert_to_bf16(bf16_b, inp, B * T * C);
+    // cublas is column major, so this computes out^T (OC, B*T) = weight (OC, C) * inp^T (C, B*T)
+    cublasCheck(cublasGemmEx(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, OC, B*T, C, &one,
+                             bf16_a, CUDA_R_16BF, C, bf16_b, CUDA_R_16BF, C, &zero,
+                             out, CUDA_R_32F, OC, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    if (bias != NULL) {
+        add_bias(out, bias, B * T * OC, OC);
+    }
+}
+
 void gelu_forward(float* out, const float* inp, int N); // defined further down
 
 // Group 13: the shared forward matmul wrapper. Every forward matmul of the model goes through here.
@@ -769,11 +853,18 @@ void matmul_forward(float* out, float* gelu_out,
                     const float* inp, const float* weight, const float* bias,
                     int B, int T, int C, int OC) {
     int gelu_done = 0; // set to 1 in a case that fuses GELU and has written gelu_out itself
-    if (matmul_precision != MATMUL_PREC_FP32) {
-        // T4 (Pol): BF16 path. To start: convert inp/weight to BF16 here, multiply with
-        // FP32 accumulation, write FP32 out. Combine with matmul_fwd_impl as needed.
-        fprintf(stderr, "matmul_forward: precision %s not implemented yet\n", matmul_precision_name(matmul_precision));
-        exit(EXIT_FAILURE);
+    if (matmul_precision == MATMUL_PREC_BF16) {
+        // T4: bf16 operands with cublasGemmEx (-k 1), kernel4 has no bf16 version, cuBLASLt bf16 is not done yet
+        if (matmul_fwd_impl != MATMUL_FWD_CUBLAS) {
+            fprintf(stderr, "matmul_forward: bf16 is only implemented for -k 1 (cublas), not for %s\n",
+                    matmul_fwd_impl_name(matmul_fwd_impl));
+            exit(EXIT_FAILURE);
+        }
+        matmul_forward_bf16(out, inp, weight, bias, B, T, C, OC);
+        if (gelu_out != NULL) {
+            gelu_forward(gelu_out, out, B * T * OC);
+        }
+        return;
     }
     switch (matmul_fwd_impl) {
         case MATMUL_FWD_KERNEL4: {
@@ -870,10 +961,26 @@ void matmul_backward(float* dinp, float* dweight, float* dbias,
                      int B, int T, int C, int OC) {
     float one = 1.0f;
     float zero = 0.0f;
-    // backward to input, uses = in the backward pass (set the gradient)
-    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one, weight, C, dout, OC, &zero, dinp, C));
-    // backward to weight, uses += in the backward pass (accumulate the gradient)
-    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one, inp, C, dout, OC, &one, dweight, C));
+    if (matmul_precision == MATMUL_PREC_BF16) {
+        // bf16 operands, fp32 accumulate and output
+        convert_to_bf16(bf16_a, weight, OC * C);
+        convert_to_bf16(bf16_b, dout, B * T * OC);
+        // backward to input, uses = (set the gradient)
+        cublasCheck(cublasGemmEx(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one,
+                                 bf16_a, CUDA_R_16BF, C, bf16_b, CUDA_R_16BF, OC, &zero,
+                                 dinp, CUDA_R_32F, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        // dout is still in bf16_b, the weight in bf16_a is no longer needed
+        convert_to_bf16(bf16_a, inp, B * T * C);
+        // backward to weight, uses += so the output stays fp32
+        cublasCheck(cublasGemmEx(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one,
+                                 bf16_a, CUDA_R_16BF, C, bf16_b, CUDA_R_16BF, OC, &one,
+                                 dweight, CUDA_R_32F, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    } else {
+        // backward to input, uses = in the backward pass (set the gradient)
+        cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one, weight, C, dout, OC, &zero, dinp, C));
+        // backward to weight, uses += in the backward pass (accumulate the gradient)
+        cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one, inp, C, dout, OC, &one, dweight, C));
+    }
     // backward to bias, if given, does a +=
     if (dbias != NULL) {
         const int block_size = 1024;
@@ -1269,6 +1376,10 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
         model->num_activations = num_activations;
         model->acts_memory = malloc_and_point_activations(&model->acts, model->act_sizes);
         printf("allocated %zu MiB for activations\n", (num_activations * sizeof(float)) >> 20); // >> 20 is /(1024*1024)
+        // the forward runs first, so the bf16 operands are allocated here
+        if (matmul_precision == MATMUL_PREC_BF16) {
+            bf16_scratch_alloc(B, T, model->config.channels, model->config.padded_vocab_size);
+        }
         // also create memory for caching inputs and targets
         cudaCheck(cudaMalloc((void**)&model->inputs, B * T * sizeof(int)));
         cudaCheck(cudaMalloc((void**)&model->targets, B * T * sizeof(int)));
@@ -1529,6 +1640,8 @@ void gpt2_free(GPT2 *model) {
     cudaCheck(cudaFree(model->inputs));
     cudaCheck(cudaFree(model->targets));
     cudaFreeHost(model->cpu_losses);
+    cudaCheck(cudaFree(bf16_a));
+    cudaCheck(cudaFree(bf16_b));
 }
 
 #ifndef TESTING
@@ -1617,7 +1730,7 @@ void error_usage() {
     fprintf(stderr, "  -g <int>    genT, how many steps of inference we do (default = 64)\n");
     fprintf(stderr, "  -f <int>    TF32 for cuBLAS: 1 = on if GPU supports it (default), 0 = pure FP32\n");
     fprintf(stderr, "  -k <int>    forward matmul: 0 kernel4, 1 cublas, 2 cublasLt (default = 0)\n");
-    fprintf(stderr, "  -p <int>    precision of all matmuls: 0 fp32, 1 bf16 (default = 0)\n");
+    fprintf(stderr, "  -p <int>    precision of the linear matmuls: 0 fp32, 1 bf16 (needs -k 1) (default = 0)\n");
     fprintf(stderr, "  -w <int>    warm-up steps excluded from the timing summary (default = 3)\n");
     exit(EXIT_FAILURE);
 }
@@ -1842,7 +1955,8 @@ int main(int argc, char *argv[]) {
     double mean_s = timed_steps > 0 ? timed_sum_s / timed_steps : 0.0;
     double var_s = timed_steps > 1 ? (timed_sumsq_s - timed_steps * mean_s * mean_s) / (timed_steps - 1) : 0.0;
     // llm.c's own GPU buffers: weights, gradients, AdamW m and v, activations, activation gradients
-    size_t llmc_bytes = (4 * model.num_parameters + model.num_activations + model.num_grad_acts) * sizeof(float);
+    // (+ the bf16 gemm operands of T4, 0 in fp32)
+    size_t llmc_bytes = (4 * model.num_parameters + model.num_activations + model.num_grad_acts) * sizeof(float) + bf16_scratch_bytes;
     printf("RESULT tf32=%d impl=%s precision=%s steps=%d warmup=%d mean_ms=%.3f std_ms=%.3f tok_per_s=%.0f "
            "llmc_mem_mib=%.0f gpu_mem_mib=%.0f first_val_loss=%.6f final_val_loss=%.6f final_train_loss=%.6f\n",
            enable_tf32, matmul_fwd_impl_name(matmul_fwd_impl), matmul_precision_name(matmul_precision),
